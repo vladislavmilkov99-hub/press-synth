@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Press synth</title>
-<meta name="claude:search" content="A touchscreen synthesizer played by pressing harder or softer, made for iPhones with 3D Touch. It opens with a pressure check, then shows twenty note pads over red and orange paper-like hills that rise under each finger. Pressing opens the filter, bends the pitch or swells the volume. Also: pressure-sensitive instrument, expressive pad controller, MPE-style toy synth.">
+<meta name="claude:search" content="A touchscreen synthesizer played by pressing harder or softer, made for iPhones with 3D Touch and MacBook trackpads. It opens with a pressure check, then shows twenty note pads over red and orange paper-like hills that rise under each finger. Pressing opens the filter, bends the pitch or swells the volume. Also: pressure-sensitive instrument, expressive pad controller, MPE-style toy synth.">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <style>
@@ -32,10 +32,10 @@ body:not(.checking) #check{display:none}
 <div id="oops" hidden></div>
 <script>
 // Kept apart from the main script so it still runs, and can report, if that one fails to load.
-var VERSION = 'v2', UA = navigator.userAgent;
+var VERSION = 'v3', UA = navigator.userAgent;
 var IOS = ((/OS (\d+[_\d]*) like Mac/.exec(UA) || [])[1] || '').replace(/_/g, '.');
 var SAFARI = (/Version\/([\d.]+)/.exec(UA) || [])[1] || '';
-var DEVICE = (IOS ? 'iOS ' + IOS : 'Not an iPhone') + ', Safari ' + (SAFARI || 'unknown') + ', ' + VERSION;
+var DEVICE = (IOS ? 'iOS ' + IOS : /Macintosh/.test(UA) ? 'Mac' : 'Not an iPhone or Mac') + ', Safari ' + (SAFARI || 'unknown') + ', ' + VERSION;
 function oops(text) {
   var el = document.getElementById('oops');
   if (!el.hidden) return;                // the first error is the useful one
@@ -54,13 +54,14 @@ window.addEventListener('unhandledrejection', function (e) { oops('Promise: ' + 
 <div id="stage"><canvas id="c"></canvas>
   <div id="check">
     <h1 id="verdict">Press the hills, softly then hard</h1>
-    <p id="detail">This checks whether your screen reports how hard you press. Sound starts after your first tap.</p>
+    <p id="detail">This checks whether your screen or trackpad reports how hard you press. Sound starts after your first tap.</p>
     <button id="play" type="button">Play</button>
     <p id="info">The page has not started. Please send a screenshot.</p>
   </div>
 </div>
 <script>
 // Written in ES5, with no web API newer than iOS 10, for the Safari on an iPhone 7 Plus.
+// Trackpad pressure uses Safari's own webkitForce mouse events, which only MacBooks send.
 (function () {
 'use strict';
 function $(id) { return document.getElementById(id); }
@@ -176,30 +177,40 @@ function stopVoice(v) {
 }
 
 /* ---------- Pressure ---------- */
-// 'force' once the screen proves it reports pressure, else 'slide' (drag up = harder).
-var source = 'unknown', peak = 0, strokes = 0, seen = {}, levels = 0;
-function readForce(f) {
-  peak = Math.max(peak, f);
+// The screen and the trackpad are judged apart: 'force' once one proves it reports pressure,
+// else 'slide' (drag up = harder).
+function sensor(name) { return { name: name, source: 'unknown', peak: 0, strokes: 0, seen: {}, levels: 0 }; }
+var screenS = sensor('screen'), padS = sensor('trackpad'), last = IOS ? screenS : padS;
+var CLICK = window.MouseEvent && MouseEvent.WEBKIT_FORCE_AT_MOUSE_DOWN || 1;
+var DEEP = window.MouseEvent && MouseEvent.WEBKIT_FORCE_AT_FORCE_MOUSE_DOWN || 2;
+function readForce(s, f) {
+  last = s; s.peak = Math.max(s.peak, f);
   var k = f.toFixed(3);
-  if (f > 0 && !seen[k] && levels < 999) { seen[k] = 1; levels++; }
-  // Some touchscreens send one fixed number, so require it to vary.
-  if (source !== 'force' && levels >= 5) { source = 'force'; report(); }
+  if (f > 0 && !s.seen[k] && s.levels < 999) { s.seen[k] = 1; s.levels++; }
+  // Some touchscreens and mice send one fixed number, so require it to vary.
+  if (s.source !== 'force' && s.levels >= 5) { s.source = 'force'; report(s); }
 }
-function report() {
-  if (source === 'force') {
+function report(s) {
+  if (s.source === 'force') {
     $('verdict').textContent = 'Pressure works';
-    $('detail').textContent = 'Your screen reports how hard you press. Press as hard as you comfortably can once, so full pressure is set to your touch.';
+    $('detail').textContent = 'Your ' + s.name + ' reports how hard you press. Press as hard as you comfortably can once, so full pressure is set to your touch.';
   } else {
     $('verdict').textContent = 'No pressure reported';
-    $('detail').textContent = 'This browser is not sending finger pressure. You can still play: touch a pad and slide up in place of pressing harder.';
+    $('detail').textContent = s === padS
+      ? 'Trackpad pressure needs Safari and a Force Touch trackpad. You can still play: hold a pad and drag up in place of pressing harder.'
+      : 'This browser is not sending finger pressure. You can still play: touch a pad and slide up in place of pressing harder.';
   }
 }
 function info() {
-  $('info').textContent = DEVICE + '. Pressure: ' + levels + ' levels, highest ' + peak.toFixed(2) + '. Audio: ' + (ctx ? ctx.state : 'off') + '.';
+  $('info').textContent = DEVICE + '. Pressure (' + last.name + '): ' + last.levels + ' levels, highest ' + last.peak.toFixed(2) + '. Audio: ' + (ctx ? ctx.state : 'off') + '.';
 }
 function pressure(f) {
-  if (source === 'force') return clamp((f.force - 0.06) / (clamp(peak * 0.92, 0.45, 1) - 0.06), 0, 1);
-  return clamp(0.12 + (f.y0 - f.y) / 150, 0, 1);
+  var s = f.s, n;
+  if (s.source !== 'force') return clamp(0.12 + (f.y0 - f.y) / 150, 0, 1);
+  if (s === screenS) return clamp((f.force - 0.06) / (clamp(s.peak * 0.92, 0.45, 1) - 0.06), 0, 1);
+  // The trackpad's range starts at a normal click, and a force click is always reachable as full.
+  n = Math.max(1, (s.peak - CLICK) / (DEEP - CLICK) * 0.92);
+  return clamp((f.force - CLICK) / (DEEP - CLICK) / n, 0, 1);
 }
 
 /* ---------- Fingers ---------- */
@@ -208,12 +219,12 @@ function held() { return Object.keys(fingers).map(function (id) { return fingers
 function checking() { return document.body.classList.contains('checking'); }
 function cell(f) {
   // While sliding for pressure, the row stays where the touch began.
-  var y = source === 'force' ? f.y : f.y0;
+  var y = f.s.source === 'force' ? f.y : f.y0;
   return [clamp(Math.floor(f.x / box.width * COLS), 0, COLS - 1), clamp(Math.floor(y / box.height * ROWS), 0, ROWS - 1)];
 }
 function down(id, x, y, force) {
   if (fingers[id]) up(id);
-  var f = { x: x - box.left, y: y - box.top, force: force || 0, p: 0, shown: 0, v: null };
+  var f = { x: x - box.left, y: y - box.top, force: force || 0, p: 0, shown: 0, v: null, s: id === 'mouse' ? padS : screenS };
   f.y0 = f.y; fingers[id] = f;
   update(f);
 }
@@ -224,7 +235,7 @@ function move(id, x, y, force) {
   update(f);
 }
 function update(f) {
-  readForce(f.force);
+  readForce(f.s, f.force);
   var midi = midiAt(cell(f));
   f.p = pressure(f);
   if (!f.v) f.v = startVoice(midi);
@@ -236,7 +247,7 @@ function up(id) {
   delete fingers[id];
   if (f.v) stopVoice(f.v);
   f.p = 0; f.gone = true; fading.push(f);
-  if (source === 'unknown' && ++strokes >= 3) { source = 'slide'; report(); }
+  if (f.s.source === 'unknown' && ++f.s.strokes >= 3) { f.s.source = 'slide'; report(f.s); }
   info();
 }
 function upAll() { Object.keys(fingers).forEach(up); }
@@ -259,8 +270,12 @@ cv.addEventListener('touchend', each(up), active);
 cv.addEventListener('touchcancel', each(up), active);
 document.addEventListener('touchmove', function (e) { e.preventDefault(); }, active);
 ['touchend', 'mousedown', 'click', 'keydown'].forEach(function (n) { document.addEventListener(n, wake, true); });
-cv.addEventListener('mousedown', function (e) { down('mouse', e.clientX, e.clientY, 0); });
-window.addEventListener('mousemove', function (e) { move('mouse', e.clientX, e.clientY, 0); });
+function drag(e) { move('mouse', e.clientX, e.clientY, e.webkitForce); }
+cv.addEventListener('mousedown', function (e) { if (e.button === 0) down('mouse', e.clientX, e.clientY, e.webkitForce); });
+window.addEventListener('mousemove', drag);
+window.addEventListener('webkitmouseforcechanged', drag);       // Safari on a MacBook, finger still
+// Stops the Mac looking up words or previewing links on a hard press.
+cv.addEventListener('webkitmouseforcewillbegin', function (e) { e.preventDefault(); });
 window.addEventListener('mouseup', function () { up('mouse'); });
 window.addEventListener('blur', upAll);
 document.addEventListener('visibilitychange', function () {
@@ -269,7 +284,7 @@ document.addEventListener('visibilitychange', function () {
 document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
 document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 $('play').addEventListener('click', function () {
-  if (source === 'unknown' && strokes) source = 'slide';
+  if (last.source === 'unknown' && last.strokes) last.source = 'slide';
   document.body.classList.remove('checking'); size();
 });
 
@@ -278,6 +293,7 @@ var g = cv.getContext('2d'), W, H;
 function size() {
   box = stage.getBoundingClientRect(); W = box.width; H = box.height;
   var d = Math.min(2, window.devicePixelRatio || 1);
+  PTS = Math.max(44, Math.round(W / 10));
   cv.width = Math.round(W * d); cv.height = Math.round(H * d); g.setTransform(d, 0, 0, d, 0, 0);
 }
 var STOPS = [[255, 176, 120], [250, 112, 74], [222, 52, 58], [150, 22, 56], [92, 14, 44]];
@@ -285,7 +301,7 @@ function mix(u) {
   var k = clamp(u, 0, 0.9999) * (STOPS.length - 1), i = Math.floor(k), a = STOPS[i], b = STOPS[i + 1];
   return 'rgb(' + a.map(function (v, j) { return Math.round(v + (b[j] - v) * (k - i)); }).join(',') + ')';
 }
-var LINES = 30, PTS = 44, FONT = "'Avenir Next',-apple-system,sans-serif";
+var LINES = 30, PTS, FONT = "'Avenir Next',-apple-system,sans-serif";
 var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 function draw(now) {
   requestAnimationFrame(draw);
