@@ -32,7 +32,7 @@ body:not(.checking) #check{display:none}
 <div id="oops" hidden></div>
 <script>
 // Kept apart from the main script so it still runs, and can report, if that one fails to load.
-var VERSION = 'v3', UA = navigator.userAgent;
+var VERSION = 'v4', UA = navigator.userAgent;
 var IOS = ((/OS (\d+[_\d]*) like Mac/.exec(UA) || [])[1] || '').replace(/_/g, '.');
 var SAFARI = (/Version\/([\d.]+)/.exec(UA) || [])[1] || '';
 var DEVICE = (IOS ? 'iOS ' + IOS : /Macintosh/.test(UA) ? 'Mac' : 'Not an iPhone or Mac') + ', Safari ' + (SAFARI || 'unknown') + ', ' + VERSION;
@@ -161,7 +161,7 @@ function shapeVoice(v, midi, p) {
   var m = v.mode;
   var bend = m === 'bend' ? 700 * p * p : 0;                    // up to a fifth
   var open = m === 'growl' ? p : m === 'bend' ? 0.45 + 0.25 * p : 0.2 + 0.5 * p;
-  var vol = m === 'swell' ? p * p * 1.1 : 0.42 + 0.5 * p;
+  var vol = m === 'swell' ? p * 1.1 : 0.42 + 0.5 * p;
   v.cut(Math.min(14000, v.s.lo * Math.pow(2, v.s.oct * open)), 0.012);
   v.q(v.s.q * (m === 'growl' ? 1 + 1.2 * p : 1), 0.02);
   v.vol(vol * 0.5, 0.012);
@@ -188,12 +188,14 @@ function readForce(s, f) {
   var k = f.toFixed(3);
   if (f > 0 && !s.seen[k] && s.levels < 999) { s.seen[k] = 1; s.levels++; }
   // Some touchscreens and mice send one fixed number, so require it to vary.
-  if (s.source !== 'force' && s.levels >= 5) { s.source = 'force'; report(s); }
+  if (s.source !== 'force' && s.levels >= 3) { s.source = 'force'; report(s); }
 }
 function report(s) {
   if (s.source === 'force') {
     $('verdict').textContent = 'Pressure works';
-    $('detail').textContent = 'Your ' + s.name + ' reports how hard you press. Press as hard as you comfortably can once, so full pressure is set to your touch.';
+    $('detail').textContent = 'Your ' + s.name + ' reports how hard you press. ' + (s === screenS
+      ? '0% is the lightest touch it feels, and 100% is the hardest press it can measure.'
+      : 'Press as hard as you comfortably can once, so full pressure is set to your touch.');
   } else {
     $('verdict').textContent = 'No pressure reported';
     $('detail').textContent = s === padS
@@ -207,7 +209,8 @@ function info() {
 function pressure(f) {
   var s = f.s, n;
   if (s.source !== 'force') return clamp(0.12 + (f.y0 - f.y) / 150, 0, 1);
-  if (s === screenS) return clamp((f.force - 0.06) / (clamp(s.peak * 0.92, 0.45, 1) - 0.06), 0, 1);
+  // Safari already divides by the most the screen can measure, so 0 to 1 is the sensor's full range.
+  if (s === screenS) return clamp(f.force, 0, 1);
   // The trackpad's range starts at a normal click, and a force click is always reachable as full.
   n = Math.max(1, (s.peak - CLICK) / (DEEP - CLICK) * 0.92);
   return clamp((f.force - CLICK) / (DEEP - CLICK) / n, 0, 1);
@@ -224,18 +227,24 @@ function cell(f) {
 }
 function down(id, x, y, force) {
   if (fingers[id]) up(id);
-  var f = { x: x - box.left, y: y - box.top, force: force || 0, p: 0, shown: 0, v: null, s: id === 'mouse' ? padS : screenS };
+  var f = { x: x - box.left, y: y - box.top, force: force || 0, raw: force || 0, p: 0, shown: 0, v: null, s: id === 'mouse' ? padS : screenS };
   f.y0 = f.y; fingers[id] = f;
-  update(f);
+  update(f, f.force);
 }
 function move(id, x, y, force) {
   var f = fingers[id];
   if (!f) return;
-  f.x = x - box.left; f.y = y - box.top; f.force = force || 0;
-  update(f);
+  f.x = x - box.left; f.y = y - box.top; f.raw = force || 0;
+  f.force = steady(f, f.raw);
+  update(f, f.raw);
 }
-function update(f) {
-  readForce(f.s, f.force);
+// Averages out the tremor of a held finger, but follows a quick press straight away.
+function steady(f, raw) {
+  var gap = Math.abs(raw - f.force);
+  return f.force + (raw - f.force) * clamp(0.25 + gap * 8, 0, 1);
+}
+function update(f, raw) {
+  readForce(f.s, raw);
   var midi = midiAt(cell(f));
   f.p = pressure(f);
   if (!f.v) f.v = startVoice(midi);
@@ -306,6 +315,12 @@ var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 function draw(now) {
   requestAnimationFrame(draw);
   var t = calm ? 0 : now / 1000, down = held(), i, k, j, f, x, y0, h, dx, dy, e, lift, top = 0;
+  // Safari sends nothing while the force is unchanged, so finish settling here.
+  down.forEach(function (q) {
+    if (q.force === q.raw) return;
+    q.force = Math.abs(q.raw - q.force) < 0.002 ? q.raw : steady(q, q.raw);
+    update(q, q.raw);
+  });
   fading = fading.filter(function (q) { return q.shown >= 0.01; });
   var all = down.concat(fading);
   all.forEach(function (q) { q.shown += (q.p + (q.gone ? 0 : 0.06) - q.shown) * 0.3; });
