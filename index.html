@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Press synth</title>
-<meta name="claude:search" content="A touchscreen synthesizer played by pressing harder or softer, made for iPhones with 3D Touch and MacBook trackpads. It opens with a pressure check, then shows twenty note pads over red and orange paper-like hills that rise under each finger. Pressing opens the filter, bends the pitch or swells the volume. Also: pressure-sensitive instrument, expressive pad controller, MPE-style toy synth.">
+<meta name="claude:search" content="A touchscreen synthesizer played by pressing harder or softer, made for iPhones with 3D Touch and MacBook trackpads. Several fingers can play at once, each with its own strength. It opens with a pressure check, then shows twenty note pads over red and orange paper-like hills that rise under each finger. Pressing opens the filter, bends the pitch or swells the volume. Also: pressure-sensitive instrument, expressive pad controller, MPE-style toy synth.">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <style>
@@ -24,6 +24,8 @@ button{height:52px;padding:0 28px;border:0;border-radius:26px;background:#ffd84a
 #info{margin:14px auto 0!important;min-height:0!important;font-size:13px;color:#ffb9a3}
 #oops{position:absolute;z-index:2;left:0;right:0;top:0;padding:12px 16px;background:#ffd84a;color:#4a0d24;font-weight:600;-webkit-user-select:text;user-select:text}
 #oops[hidden]{display:none}
+#tip{flex:none;padding:10px 16px;background:#ffd84a;color:#4a0d24;font-weight:600;text-align:center}
+#tip[hidden]{display:none}
 .checking header{display:none}
 body:not(.checking) #check{display:none}
 </style>
@@ -32,7 +34,7 @@ body:not(.checking) #check{display:none}
 <div id="oops" hidden></div>
 <script>
 // Kept apart from the main script so it still runs, and can report, if that one fails to load.
-var VERSION = 'v4', UA = navigator.userAgent;
+var VERSION = 'v5', UA = navigator.userAgent;
 var IOS = ((/OS (\d+[_\d]*) like Mac/.exec(UA) || [])[1] || '').replace(/_/g, '.');
 var SAFARI = (/Version\/([\d.]+)/.exec(UA) || [])[1] || '';
 var DEVICE = (IOS ? 'iOS ' + IOS : /Macintosh/.test(UA) ? 'Mac' : 'Not an iPhone or Mac') + ', Safari ' + (SAFARI || 'unknown') + ', ' + VERSION;
@@ -59,6 +61,7 @@ window.addEventListener('unhandledrejection', function (e) { oops('Promise: ' + 
     <p id="info">The page has not started. Please send a screenshot.</p>
   </div>
 </div>
+<div id="tip" hidden></div>
 <script>
 // Written in ES5, with no web API newer than iOS 10, for the Safari on an iPhone 7 Plus.
 // Trackpad pressure uses Safari's own webkitForce mouse events, which only MacBooks send.
@@ -181,6 +184,9 @@ function stopVoice(v) {
 // else 'slide' (drag up = harder).
 function sensor(name) { return { name: name, source: 'unknown', peak: 0, strokes: 0, seen: {}, levels: 0 }; }
 var screenS = sensor('screen'), padS = sensor('trackpad'), last = IOS ? screenS : padS;
+// The Mac app sends every finger on the trackpad, in grams. 100% matches the iPhone's screen, about 385 g.
+var FULL = 385, multiS = sensor('trackpad');
+multiS.source = 'force';
 var CLICK = window.MouseEvent && MouseEvent.WEBKIT_FORCE_AT_MOUSE_DOWN || 1;
 var DEEP = window.MouseEvent && MouseEvent.WEBKIT_FORCE_AT_FORCE_MOUSE_DOWN || 2;
 function readForce(s, f) {
@@ -210,7 +216,7 @@ function pressure(f) {
   var s = f.s, n;
   if (s.source !== 'force') return clamp(0.12 + (f.y0 - f.y) / 150, 0, 1);
   // Safari already divides by the most the screen can measure, so 0 to 1 is the sensor's full range.
-  if (s === screenS) return clamp(f.force, 0, 1);
+  if (s === screenS || s === multiS) return clamp(f.force, 0, 1);
   // The trackpad's range starts at a normal click, and a force click is always reachable as full.
   n = Math.max(1, (s.peak - CLICK) / (DEEP - CLICK) * 0.92);
   return clamp((f.force - CLICK) / (DEEP - CLICK) / n, 0, 1);
@@ -225,9 +231,9 @@ function cell(f) {
   var y = f.s.source === 'force' ? f.y : f.y0;
   return [clamp(Math.floor(f.x / box.width * COLS), 0, COLS - 1), clamp(Math.floor(y / box.height * ROWS), 0, ROWS - 1)];
 }
-function down(id, x, y, force) {
+function down(id, x, y, force, s) {
   if (fingers[id]) up(id);
-  var f = { x: x - box.left, y: y - box.top, force: force || 0, raw: force || 0, p: 0, shown: 0, v: null, s: id === 'mouse' ? padS : screenS };
+  var f = { x: x - box.left, y: y - box.top, force: force || 0, raw: force || 0, p: 0, shown: 0, v: null, s: s };
   f.y0 = f.y; fingers[id] = f;
   update(f, f.force);
 }
@@ -263,24 +269,29 @@ function upAll() { Object.keys(fingers).forEach(up); }
 
 var active = false;
 try { window.addEventListener('test', null, Object.defineProperty({}, 'passive', { get: function () { active = { passive: false }; } })); } catch (e) {}
-function each(fn) {
-  return function (e) {
-    e.preventDefault();
-    for (var i = 0; i < e.changedTouches.length; i++) {
-      var t = e.changedTouches[i];
-      fn('t' + t.identifier, t.clientX, t.clientY, t.force);
-    }
-  };
+// Every event carries all the fingers on the screen, so each one is brought up to date each time,
+// and a finger whose lift was never reported cannot leave a note hanging.
+function touch(e) {
+  var on = {}, i, t, id;
+  e.preventDefault();
+  for (i = 0; i < e.touches.length; i++) {
+    t = e.touches[i]; id = 't' + t.identifier; on[id] = 1;
+    if (fingers[id]) move(id, t.clientX, t.clientY, t.force);
+    else if (t.target === cv) down(id, t.clientX, t.clientY, t.force, screenS);
+  }
+  lift('t', on);
 }
-cv.addEventListener('touchstart', each(down), active);
-cv.addEventListener('touchmove', each(move), active);
-cv.addEventListener('touchforcechange', each(move), active);     // pressure changed, finger still
-cv.addEventListener('touchend', each(up), active);
-cv.addEventListener('touchcancel', each(up), active);
+function lift(kind, on) {
+  Object.keys(fingers).forEach(function (id) { if (id.charAt(0) === kind && !on[id]) up(id); });
+}
+// touchforcechange: the pressure changed while the finger stayed still.
+['touchstart', 'touchmove', 'touchforcechange', 'touchend', 'touchcancel'].forEach(function (n) {
+  cv.addEventListener(n, touch, active);
+});
 document.addEventListener('touchmove', function (e) { e.preventDefault(); }, active);
 ['touchend', 'mousedown', 'click', 'keydown'].forEach(function (n) { document.addEventListener(n, wake, true); });
 function drag(e) { move('mouse', e.clientX, e.clientY, e.webkitForce); }
-cv.addEventListener('mousedown', function (e) { if (e.button === 0) down('mouse', e.clientX, e.clientY, e.webkitForce); });
+cv.addEventListener('mousedown', function (e) { if (e.button === 0 && !NATIVE) down('mouse', e.clientX, e.clientY, e.webkitForce, padS); });
 window.addEventListener('mousemove', drag);
 window.addEventListener('webkitmouseforcechanged', drag);       // Safari on a MacBook, finger still
 // Stops the Mac looking up words or previewing links on a hard press.
@@ -296,6 +307,37 @@ $('play').addEventListener('click', function () {
   if (last.source === 'unknown' && last.strokes) last.source = 'slide';
   document.body.classList.remove('checking'); size();
 });
+
+/* ---------- Mac app ---------- */
+// The app shows this page and calls trackpad() with every finger. While it plays, the app holds
+// the pointer still; Esc gives it back for the menus.
+var NATIVE = !!window.NATIVE_SYNTH, playing = false;
+function setPlaying(on, fromApp) {
+  playing = on;
+  if (!on) lift('p', {});
+  if (!fromApp) window.webkit.messageHandlers.synth.postMessage(on);
+  $('tip').textContent = on ? 'Play with all your fingers. The trackpad is the whole keyboard. Press Esc to get the pointer back.'
+    : 'Click the hills to start playing with all your fingers.';
+}
+if (NATIVE) {
+  document.body.classList.remove('checking');
+  $('tip').hidden = false;
+  window.setPlaying = setPlaying;
+  // One entry per finger: [id, x, y, grams], with x and y from 0 to 1 across the trackpad.
+  window.trackpad = function (list) {
+    var on = {};
+    if (!playing) return;
+    list.forEach(function (c) {
+      var id = 'p' + c[0], x = box.left + c[1] * box.width, y = box.top + c[2] * box.height, f = Math.max(0, c[3]) / FULL;
+      on[id] = 1;
+      if (fingers[id]) move(id, x, y, f); else down(id, x, y, f, multiS);
+    });
+    lift('p', on);
+  };
+  cv.addEventListener('click', function () { if (!playing) setPlaying(true); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && playing) setPlaying(false); });
+  setPlaying(false, true);
+}
 
 /* ---------- Hills ---------- */
 var g = cv.getContext('2d'), W, H;
@@ -314,7 +356,7 @@ var LINES = 30, PTS, FONT = "'Avenir Next',-apple-system,sans-serif";
 var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 function draw(now) {
   requestAnimationFrame(draw);
-  var t = calm ? 0 : now / 1000, down = held(), i, k, j, f, x, y0, h, dx, dy, e, lift, top = 0;
+  var t = calm ? 0 : now / 1000, down = held(), i, k, j, f, x, y0, h, dx, dy, e, rise;
   // Safari sends nothing while the force is unchanged, so finish settling here.
   down.forEach(function (q) {
     if (q.force === q.raw) return;
@@ -327,7 +369,7 @@ function draw(now) {
   g.fillStyle = mix(0); g.fillRect(0, 0, W, H);
   var gap = H / (LINES - 2);
   for (i = 0; i < LINES; i++) {
-    y0 = i * gap; lift = 0;
+    y0 = i * gap; rise = 0;
     g.beginPath(); g.moveTo(-4, y0 + gap * 2 + 8);
     for (k = 0; k <= PTS; k++) {
       x = k / PTS * W; h = 3 * Math.sin(x * 0.017 + i * 0.55 + t * 0.7);
@@ -336,22 +378,31 @@ function draw(now) {
         e = Math.exp(-dx * dx - dy * dy);
         if (e > 0.004) {
           h += e * f.shown * (150 + 9 * Math.sin(t * 34 + x * 0.09) * f.shown);
-          lift = Math.max(lift, Math.exp(-dy * dy) * f.shown);
+          rise = Math.max(rise, Math.exp(-dy * dy) * f.shown);
         }
       }
       g.lineTo(x, y0 - h);
     }
     g.lineTo(W + 4, y0 + gap * 2 + 8); g.closePath();
     g.fillStyle = mix(i / LINES); g.fill();
-    g.strokeStyle = 'rgba(255,' + Math.round(214 + 10 * lift) + ',' + Math.round(190 - 116 * lift) + ',' + (0.28 + 0.72 * lift).toFixed(3) + ')';
-    g.lineWidth = 1 + 2.4 * lift; g.stroke();
+    g.strokeStyle = 'rgba(255,' + Math.round(214 + 10 * rise) + ',' + Math.round(190 - 116 * rise) + ',' + (0.28 + 0.72 * rise).toFixed(3) + ')';
+    g.lineWidth = 1 + 2.4 * rise; g.stroke();
   }
   if (!checking()) labels(down);
-  if (down.length) {
-    down.forEach(function (q) { top = Math.max(top, q.p); });
+  if (down.length === 1) {
     g.textAlign = 'right'; g.fillStyle = '#4a0d24'; g.font = '700 64px ' + FONT;
-    g.fillText(Math.round(top * 100) + '%', W - 16, checking() ? 72 : 100);
+    g.fillText(Math.round(down[0].p * 100) + '%', W - 16, checking() ? 72 : 100);
   }
+  if (down.length > 1) strengths(down);
+}
+// With several fingers down, each hill carries its own number.
+function strengths(down) {
+  g.textAlign = 'center'; g.font = '700 30px ' + FONT; g.lineJoin = 'round'; g.lineWidth = 7;
+  g.strokeStyle = '#4a0d24'; g.fillStyle = '#ffd84a';
+  down.forEach(function (q) {
+    var x = clamp(q.x, 44, W - 44), y = Math.max(40, q.y - 62 - 150 * q.shown), t = Math.round(q.p * 100) + '%';
+    g.strokeText(t, x, y); g.fillText(t, x, y);
+  });
 }
 function labels(down) {
   var live = {}, r, c, x, y;
