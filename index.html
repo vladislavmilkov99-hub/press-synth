@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Press synth</title>
+<meta name="claude:search" content="A touchscreen synthesizer played by pressing harder or softer, made for iPhones with 3D Touch. It opens with a pressure check, then shows twenty note pads over red and orange paper-like hills that rise under each finger. Pressing opens the filter, bends the pitch or swells the volume. Also: pressure-sensitive instrument, expressive pad controller, MPE-style toy synth.">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;overflow:hidden;background:#4a0d24;color:#fff3e6;font:16px/1.4 'Avenir Next',-apple-system,sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-text-size-adjust:100%}
+body{display:flex;flex-direction:column;overscroll-behavior:none}
+header{flex:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 8px;padding:8px 16px 10px;background:#4a0d24}
+label{font-size:13px;color:#ffb9a3}
+select{display:block;width:100%;height:44px;margin-top:2px;padding:0 8px;border:0;border-radius:10px;background:#7a1530;color:#fff3e6;font:500 16px 'Avenir Next',-apple-system,sans-serif;-webkit-appearance:none;appearance:none;text-overflow:ellipsis}
+select:focus-visible,button:focus-visible{outline:3px solid #ffd84a;outline-offset:2px}
+#stage{flex:1;position:relative;touch-action:none;overflow:hidden}
+canvas{position:absolute;left:0;top:0;width:100%;height:100%}
+#check{position:absolute;left:0;right:0;bottom:0;padding:16px 16px 14px;background:#4a0d24;text-align:center}
+#check h1{margin:0 0 6px;font-size:28px;line-height:1.1;font-weight:700}
+#check p{margin:0 auto 14px;max-width:34em;min-height:2.8em}
+button{height:52px;padding:0 28px;border:0;border-radius:26px;background:#ffd84a;color:#4a0d24;font:700 18px 'Avenir Next',-apple-system,sans-serif}
+#info{margin:14px auto 0!important;min-height:0!important;font-size:13px;color:#ffb9a3}
+#oops{position:absolute;z-index:2;left:0;right:0;top:0;padding:12px 16px;background:#ffd84a;color:#4a0d24;font-weight:600;-webkit-user-select:text;user-select:text}
+#oops[hidden]{display:none}
+.checking header{display:none}
+body:not(.checking) #check{display:none}
+</style>
+</head>
+<body class="checking">
+<div id="oops" hidden></div>
+<script>
+// Kept apart from the main script so it still runs, and can report, if that one fails to load.
+var VERSION = 'v2', UA = navigator.userAgent;
+var IOS = ((/OS (\d+[_\d]*) like Mac/.exec(UA) || [])[1] || '').replace(/_/g, '.');
+var SAFARI = (/Version\/([\d.]+)/.exec(UA) || [])[1] || '';
+var DEVICE = (IOS ? 'iOS ' + IOS : 'Not an iPhone') + ', Safari ' + (SAFARI || 'unknown') + ', ' + VERSION;
+function oops(text) {
+  var el = document.getElementById('oops');
+  if (!el.hidden) return;                // the first error is the useful one
+  el.textContent = 'Something broke. Please send a screenshot of this: ' + text + ' (' + DEVICE + ')';
+  el.hidden = false;
+}
+window.onerror = function (msg, src, line, col) { oops(msg + ' at ' + line + ':' + col); };
+window.addEventListener('unhandledrejection', function (e) { oops('Promise: ' + (e.reason && e.reason.message || e.reason)); });
+</script>
+<header>
+  <label>Press does<select id="mode"><option value="growl">Growl</option><option value="bend">Bend</option><option value="swell">Swell</option></select></label>
+  <label>Sound<select id="sound"><option value="brass">Brass</option><option value="bass">Bass</option><option value="glass">Glass</option></select></label>
+  <label>Scale<select id="scale"><option value="minor">Minor</option><option value="major">Major</option><option value="hira">Hirajoshi</option><option value="insen">Insen</option></select></label>
+  <label>Key<select id="key"></select></label>
+</header>
+<div id="stage"><canvas id="c"></canvas>
+  <div id="check">
+    <h1 id="verdict">Press the hills, softly then hard</h1>
+    <p id="detail">This checks whether your screen reports how hard you press. Sound starts after your first tap.</p>
+    <button id="play" type="button">Play</button>
+    <p id="info">The page has not started. Please send a screenshot.</p>
+  </div>
+</div>
+<script>
+// Written in ES5, with no web API newer than iOS 10, for the Safari on an iPhone 7 Plus.
+(function () {
+'use strict';
+function $(id) { return document.getElementById(id); }
+function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+var NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+var SCALES = { minor: [0, 3, 5, 7, 10], major: [0, 2, 4, 7, 9], hira: [0, 2, 3, 7, 8], insen: [0, 1, 5, 7, 10] };
+var COLS = 5, ROWS = 4;                  // each row is one octave
+$('key').innerHTML = NAMES.map(function (n, i) { return '<option value="' + i + '">' + n + '</option>'; }).join('');
+$('key').value = '9';
+
+// Settings are a per-browser convenience, so losing them is fine.
+var FIELDS = ['mode', 'sound', 'scale', 'key'], saved = {};
+try { saved = JSON.parse(localStorage.getItem('press-synth')) || {}; } catch (e) {}
+FIELDS.forEach(function (f) {
+  var el = $(f), i;
+  for (i = 0; i < el.options.length; i++) if (el.options[i].value === saved[f]) el.value = saved[f];
+  el.addEventListener('change', function () {
+    var out = {};
+    FIELDS.forEach(function (k) { out[k] = $(k).value; });
+    try { localStorage.setItem('press-synth', JSON.stringify(out)); } catch (e) {}
+  });
+});
+
+/* ---------- Audio ---------- */
+var ctx, master, echo, silent;
+function silentWav() {                   // 0.5 s of 8-bit silence
+  var n = 4000, b = new Uint8Array(44 + n), v = new DataView(b.buffer), i;
+  for (i = 44; i < b.length; i++) b[i] = 128;
+  function str(o, t) { for (var k = 0; k < t.length; k++) b[o + k] = t.charCodeAt(k); }
+  str(0, 'RIFF'); v.setUint32(4, 36 + n, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 8000, true); v.setUint32(28, 8000, true);
+  v.setUint16(32, 1, true); v.setUint16(34, 8, true); str(36, 'data'); v.setUint32(40, n, true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+function ignore() {}
+// iOS only allows audio to start from the end of a touch, and can interrupt it later.
+function wake() {
+  var AC = window.AudioContext || window.webkitAudioContext, p;
+  if (!AC) return;
+  if (!ctx) {
+    ctx = new AC();
+    master = ctx.createGain(); master.gain.value = 0.55;
+    var comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -14; comp.ratio.value = 8; comp.attack.value = 0.004; comp.release.value = 0.15;
+    master.connect(comp); comp.connect(ctx.destination);
+    echo = ctx.createGain(); echo.gain.value = 0.28;
+    var d = ctx.createDelay(1), fb = ctx.createGain(), tone = ctx.createBiquadFilter();
+    d.delayTime.value = 0.31; fb.gain.value = 0.38; tone.frequency.value = 2200;
+    echo.connect(d); d.connect(tone); tone.connect(fb); fb.connect(d); tone.connect(master);
+    // A looping silent <audio> keeps Web Audio audible with the ring switch on silent.
+    silent = new Audio(silentWav()); silent.loop = true;
+  }
+  if (ctx.state !== 'running') { p = ctx.resume(); if (p) p.then(info, ignore); }
+  if (silent.paused) { p = silent.play(); if (p) p.then(ignore, ignore); }
+}
+var SOUNDS = {
+  brass: { osc: [['sawtooth', 0, -6, 0.3], ['sawtooth', 0, 7, 0.3], ['square', -12, 0, 0.16]], lo: 260, oct: 4.6, q: 3, shift: 0 },
+  bass: { osc: [['sawtooth', 0, 0, 0.36], ['square', 0, 5, 0.24], ['sine', -12, 0, 0.4]], lo: 120, oct: 5, q: 9, shift: -12 },
+  glass: { osc: [['triangle', 0, 0, 0.5], ['sine', 12, 4, 0.22], ['sine', 19, -3, 0.12]], lo: 700, oct: 3.6, q: 1, shift: 12 }
+};
+function midiAt(c) { return 45 + (+$('key').value - 9) + SCALES[$('scale').value][c[0]] + 12 * (ROWS - 1 - c[1]); }
+function hz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+// Glides a parameter toward a target. It works out the current value itself and clears the old
+// events, because old Safari slows down when a held note piles up thousands of them.
+function glider(param, start) {
+  var from = start, to = start, t0 = 0, tc = 1;
+  param.value = start;
+  return function (target, seconds) {
+    if (target === to) return;
+    var t = ctx.currentTime;
+    from = to + (from - to) * Math.exp(-(t - t0) / tc);
+    to = target; t0 = t; tc = seconds;
+    param.cancelScheduledValues(0);
+    param.setValueAtTime(from, t);
+    param.setTargetAtTime(to, t, tc);
+  };
+}
+function startVoice(midi) {
+  if (!ctx || ctx.state !== 'running') return null;
+  var s = SOUNDS[$('sound').value], t = ctx.currentTime;
+  var f = ctx.createBiquadFilter(), g = ctx.createGain(), vib = ctx.createGain(), lfo = ctx.createOscillator();
+  f.type = 'lowpass'; lfo.frequency.value = 5.6; lfo.connect(vib);
+  var osc = s.osc.map(function (d) {
+    var o = ctx.createOscillator(), og = ctx.createGain();
+    o.type = d[0]; og.gain.value = d[3];
+    vib.connect(o.detune); o.connect(og); og.connect(f); o.start(t);
+    return { o: o, semi: d[1], cents: d[2], freq: glider(o.frequency, hz(midi + s.shift + d[1])), bend: glider(o.detune, d[2]) };
+  });
+  lfo.start(t); f.connect(g); g.connect(master); g.connect(echo);
+  return {
+    s: s, mode: $('mode').value, osc: osc, lfo: lfo, out: g,
+    cut: glider(f.frequency, s.lo), q: glider(f.Q, s.q), vol: glider(g.gain, 0), vib: glider(vib.gain, 0)
+  };
+}
+function shapeVoice(v, midi, p) {
+  var m = v.mode;
+  var bend = m === 'bend' ? 700 * p * p : 0;                    // up to a fifth
+  var open = m === 'growl' ? p : m === 'bend' ? 0.45 + 0.25 * p : 0.2 + 0.5 * p;
+  var vol = m === 'swell' ? p * p * 1.1 : 0.42 + 0.5 * p;
+  v.cut(Math.min(14000, v.s.lo * Math.pow(2, v.s.oct * open)), 0.012);
+  v.q(v.s.q * (m === 'growl' ? 1 + 1.2 * p : 1), 0.02);
+  v.vol(vol * 0.5, 0.012);
+  v.vib(m === 'bend' ? 0 : 38 * Math.max(0, p - 0.55), 0.03);
+  v.osc.forEach(function (o) { o.freq(hz(midi + v.s.shift + o.semi), 0.025); o.bend(o.cents + bend, 0.015); });
+}
+function stopVoice(v) {
+  var end = ctx.currentTime + 0.7;
+  v.vol(0, 0.07);
+  v.osc.forEach(function (o) { o.o.stop(end); });
+  v.lfo.stop(end);
+  v.lfo.onended = function () { v.out.disconnect(); };
+}
+
+/* ---------- Pressure ---------- */
+// 'force' once the screen proves it reports pressure, else 'slide' (drag up = harder).
+var source = 'unknown', peak = 0, strokes = 0, seen = {}, levels = 0;
+function readForce(f) {
+  peak = Math.max(peak, f);
+  var k = f.toFixed(3);
+  if (f > 0 && !seen[k] && levels < 999) { seen[k] = 1; levels++; }
+  // Some touchscreens send one fixed number, so require it to vary.
+  if (source !== 'force' && levels >= 5) { source = 'force'; report(); }
+}
+function report() {
+  if (source === 'force') {
+    $('verdict').textContent = 'Pressure works';
+    $('detail').textContent = 'Your screen reports how hard you press. Press as hard as you comfortably can once, so full pressure is set to your touch.';
+  } else {
+    $('verdict').textContent = 'No pressure reported';
+    $('detail').textContent = 'This browser is not sending finger pressure. You can still play: touch a pad and slide up in place of pressing harder.';
+  }
+}
+function info() {
+  $('info').textContent = DEVICE + '. Pressure: ' + levels + ' levels, highest ' + peak.toFixed(2) + '. Audio: ' + (ctx ? ctx.state : 'off') + '.';
+}
+function pressure(f) {
+  if (source === 'force') return clamp((f.force - 0.06) / (clamp(peak * 0.92, 0.45, 1) - 0.06), 0, 1);
+  return clamp(0.12 + (f.y0 - f.y) / 150, 0, 1);
+}
+
+/* ---------- Fingers ---------- */
+var stage = $('stage'), cv = $('c'), fingers = {}, fading = [], box;
+function held() { return Object.keys(fingers).map(function (id) { return fingers[id]; }); }
+function checking() { return document.body.classList.contains('checking'); }
+function cell(f) {
+  // While sliding for pressure, the row stays where the touch began.
+  var y = source === 'force' ? f.y : f.y0;
+  return [clamp(Math.floor(f.x / box.width * COLS), 0, COLS - 1), clamp(Math.floor(y / box.height * ROWS), 0, ROWS - 1)];
+}
+function down(id, x, y, force) {
+  if (fingers[id]) up(id);
+  var f = { x: x - box.left, y: y - box.top, force: force || 0, p: 0, shown: 0, v: null };
+  f.y0 = f.y; fingers[id] = f;
+  update(f);
+}
+function move(id, x, y, force) {
+  var f = fingers[id];
+  if (!f) return;
+  f.x = x - box.left; f.y = y - box.top; f.force = force || 0;
+  update(f);
+}
+function update(f) {
+  readForce(f.force);
+  var midi = midiAt(cell(f));
+  f.p = pressure(f);
+  if (!f.v) f.v = startVoice(midi);
+  if (f.v) shapeVoice(f.v, midi, f.p);
+}
+function up(id) {
+  var f = fingers[id];
+  if (!f) return;
+  delete fingers[id];
+  if (f.v) stopVoice(f.v);
+  f.p = 0; f.gone = true; fading.push(f);
+  if (source === 'unknown' && ++strokes >= 3) { source = 'slide'; report(); }
+  info();
+}
+function upAll() { Object.keys(fingers).forEach(up); }
+
+var active = false;
+try { window.addEventListener('test', null, Object.defineProperty({}, 'passive', { get: function () { active = { passive: false }; } })); } catch (e) {}
+function each(fn) {
+  return function (e) {
+    e.preventDefault();
+    for (var i = 0; i < e.changedTouches.length; i++) {
+      var t = e.changedTouches[i];
+      fn('t' + t.identifier, t.clientX, t.clientY, t.force);
+    }
+  };
+}
+cv.addEventListener('touchstart', each(down), active);
+cv.addEventListener('touchmove', each(move), active);
+cv.addEventListener('touchforcechange', each(move), active);     // pressure changed, finger still
+cv.addEventListener('touchend', each(up), active);
+cv.addEventListener('touchcancel', each(up), active);
+document.addEventListener('touchmove', function (e) { e.preventDefault(); }, active);
+['touchend', 'mousedown', 'click', 'keydown'].forEach(function (n) { document.addEventListener(n, wake, true); });
+cv.addEventListener('mousedown', function (e) { down('mouse', e.clientX, e.clientY, 0); });
+window.addEventListener('mousemove', function (e) { move('mouse', e.clientX, e.clientY, 0); });
+window.addEventListener('mouseup', function () { up('mouse'); });
+window.addEventListener('blur', upAll);
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) { upAll(); if (silent) silent.pause(); }
+});
+document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+$('play').addEventListener('click', function () {
+  if (source === 'unknown' && strokes) source = 'slide';
+  document.body.classList.remove('checking'); size();
+});
+
+/* ---------- Hills ---------- */
+var g = cv.getContext('2d'), W, H;
+function size() {
+  box = stage.getBoundingClientRect(); W = box.width; H = box.height;
+  var d = Math.min(2, window.devicePixelRatio || 1);
+  cv.width = Math.round(W * d); cv.height = Math.round(H * d); g.setTransform(d, 0, 0, d, 0, 0);
+}
+var STOPS = [[255, 176, 120], [250, 112, 74], [222, 52, 58], [150, 22, 56], [92, 14, 44]];
+function mix(u) {
+  var k = clamp(u, 0, 0.9999) * (STOPS.length - 1), i = Math.floor(k), a = STOPS[i], b = STOPS[i + 1];
+  return 'rgb(' + a.map(function (v, j) { return Math.round(v + (b[j] - v) * (k - i)); }).join(',') + ')';
+}
+var LINES = 30, PTS = 44, FONT = "'Avenir Next',-apple-system,sans-serif";
+var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+function draw(now) {
+  requestAnimationFrame(draw);
+  var t = calm ? 0 : now / 1000, down = held(), i, k, j, f, x, y0, h, dx, dy, e, lift, top = 0;
+  fading = fading.filter(function (q) { return q.shown >= 0.01; });
+  var all = down.concat(fading);
+  all.forEach(function (q) { q.shown += (q.p + (q.gone ? 0 : 0.06) - q.shown) * 0.3; });
+  g.fillStyle = mix(0); g.fillRect(0, 0, W, H);
+  var gap = H / (LINES - 2);
+  for (i = 0; i < LINES; i++) {
+    y0 = i * gap; lift = 0;
+    g.beginPath(); g.moveTo(-4, y0 + gap * 2 + 8);
+    for (k = 0; k <= PTS; k++) {
+      x = k / PTS * W; h = 3 * Math.sin(x * 0.017 + i * 0.55 + t * 0.7);
+      for (j = 0; j < all.length; j++) {
+        f = all[j]; dx = (x - f.x) / (46 + 50 * f.shown); dy = (y0 - f.y) / (52 + 46 * f.shown);
+        e = Math.exp(-dx * dx - dy * dy);
+        if (e > 0.004) {
+          h += e * f.shown * (150 + 9 * Math.sin(t * 34 + x * 0.09) * f.shown);
+          lift = Math.max(lift, Math.exp(-dy * dy) * f.shown);
+        }
+      }
+      g.lineTo(x, y0 - h);
+    }
+    g.lineTo(W + 4, y0 + gap * 2 + 8); g.closePath();
+    g.fillStyle = mix(i / LINES); g.fill();
+    g.strokeStyle = 'rgba(255,' + Math.round(214 + 10 * lift) + ',' + Math.round(190 - 116 * lift) + ',' + (0.28 + 0.72 * lift).toFixed(3) + ')';
+    g.lineWidth = 1 + 2.4 * lift; g.stroke();
+  }
+  if (!checking()) labels(down);
+  if (down.length) {
+    down.forEach(function (q) { top = Math.max(top, q.p); });
+    g.textAlign = 'right'; g.fillStyle = '#4a0d24'; g.font = '700 64px ' + FONT;
+    g.fillText(Math.round(top * 100) + '%', W - 16, checking() ? 72 : 100);
+  }
+}
+function labels(down) {
+  var live = {}, r, c, x, y;
+  down.forEach(function (q) { live[cell(q).join()] = 1; });
+  g.textAlign = 'left'; g.font = '700 17px ' + FONT;
+  for (r = 0; r < ROWS; r++) for (c = 0; c < COLS; c++) {
+    x = c * W / COLS; y = r * H / ROWS;
+    g.fillStyle = 'rgba(74,13,36,.35)';
+    if (c) g.fillRect(x - 0.5, y + 12, 1, H / ROWS - 24);
+    g.fillStyle = live[[c, r].join()] ? '#ffd84a' : r < 2 ? '#4a0d24' : '#ffe3d2';
+    g.fillText(NAMES[midiAt([c, r]) % 12], x + 12, y + 28);
+  }
+}
+window.addEventListener('resize', size);
+window.addEventListener('orientationchange', function () { setTimeout(size, 300); });
+size(); info(); requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
